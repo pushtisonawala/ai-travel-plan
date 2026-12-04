@@ -6,4 +6,5 @@ psycopg[binary]
 python-dotenv
 requests
 streamlit
+pydeck
 tavily-python

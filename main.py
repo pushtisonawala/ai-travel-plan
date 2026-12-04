@@ -1,34 +1,34 @@
 
 
-import os
-from typing import TypedDict, Annotated
 import operator
+import os
+from typing import Annotated, TypedDict
 
 import psycopg
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.postgres import PostgresSaver
 from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
     AIMessage,
     SystemMessage,
 )
-
 from langchain_groq import ChatGroq
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
 
-from tools.tavily_tool import tavily_search
-from tools.flight_tool import search_flights
 from dotenv import load_dotenv
+
+from tools.flight_tool import search_flights
+from tools.tavily_tool import tavily_search
+
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-# LLM
 llm = ChatGroq(
-    model="openai/gpt-oss-20b"
+    model="openai/gpt-oss-20b",
 )
 
-# State
+
 class TravelState(TypedDict):
     messages: Annotated[list[AnyMessage], operator.add]
     user_query: str
@@ -36,101 +36,118 @@ class TravelState(TypedDict):
     hotel_results: str
     itinerary: str
     llm_calls: int
+    preferences: str
+    mode: str
+    origin: str
+    destination: str
+    destination_airport: str
 
-# Flight Agent
+
 def flight_agent(state: TravelState):
-    query = state["user_query"]
-    flight_data = search_flights(query)
+    flight_data = search_flights(
+        state["user_query"],
+        state.get("origin", ""),
+        state.get("destination_airport", ""),
+    )
     return {
         "flight_results": flight_data,
-        "messages": [
-            AIMessage(content=f"Flight results fetched")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "messages": [AIMessage(content="Flight-status research complete.")],
+        "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
-# Hotel Agent
-def hotel_agent(state: TravelState):
-    query = f"Best hotels for {state['user_query']}"
-    hotel_results = tavily_search(query)
 
+def hotel_agent(state: TravelState):
+    query = f"Places to stay in {state.get('destination', '')}. {state['user_query']}"
+    hotel_results = tavily_search(query)
     return {
         "hotel_results": hotel_results,
-        "messages": [
-            AIMessage(content="Hotel information fetched")
-        ],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "messages": [AIMessage(content="Accommodation research complete.")],
+        "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
-# Itinerary Agent
-def itinerary_agent(state: TravelState):
 
+def itinerary_agent(state: TravelState):
     prompt = f"""
-    Create a travel itinerary.
-    User Query:
+    Create a practical, day-by-day travel itinerary using the user's request and
+    preferences. Distinguish researched facts from suggestions. Do not invent
+    flight prices, hotel prices, bookings, or availability. Flight search results
+    are flight-status information, not ticket fares. Include links from the
+    accommodation research where available.
+
+    User request:
     {state['user_query']}
 
-    Flight Results:
+    Trip preferences:
+    {state.get('preferences', '')}
+
+    Flight-status research:
     {state['flight_results']}
 
-    Hotel Results:
+    Accommodation research:
     {state['hotel_results']}
     """
 
     response = llm.invoke([
-        SystemMessage(
-            content="You are an expert travel planner"
-        ),
-        HumanMessage(content=prompt)
+        SystemMessage(content="You are an expert, careful travel planner."),
+        HumanMessage(content=prompt),
     ])
-
     return {
         "itinerary": response.content,
         "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "llm_calls": state.get("llm_calls", 0) + 1,
     }
 
-# Final Response Agent
-def final_agent(state: TravelState):
 
-    final_prompt = f"""
-    Generate final travel response.
-
-    Flights:
-    {state['flight_results']}
-
-    Hotels:
-    {state['hotel_results']}
-
-    Itinerary:
-    {state['itinerary']}
-    """
-
-    response = llm.invoke([
-        HumanMessage(content=final_prompt)
-    ])
-
+def refinement_agent(state: TravelState):
+    response = llm.invoke(
+        [
+            SystemMessage(
+                content=(
+                    "You are an expert travel planner. Revise the existing itinerary "
+                    "according to the user's latest request. Preserve useful details, "
+                    "avoid inventing prices or booking confirmations, and return the "
+                    "complete revised itinerary."
+                )
+            ),
+            HumanMessage(
+                content=(
+                    f"Existing itinerary:\n{state.get('itinerary', '')}\n\n"
+                    f"Trip preferences:\n{state.get('preferences', '')}\n\n"
+                    f"Requested change:\n{state['user_query']}"
+                )
+            ),
+        ]
+    )
     return {
+        "itinerary": response.content,
         "messages": [response],
-        "llm_calls": state.get("llm_calls", 0) + 1
+        "llm_calls": state.get("llm_calls", 0) + 1,
     }
+
+
+def choose_start_node(state: TravelState):
+    return "refinement_agent" if state.get("mode") == "refine" else "flight_agent"
 
 
 graph = StateGraph(TravelState)
-
 graph.add_node("flight_agent", flight_agent)
 graph.add_node("hotel_agent", hotel_agent)
 graph.add_node("itinerary_agent", itinerary_agent)
-graph.add_node("final_agent", final_agent)
+graph.add_node("refinement_agent", refinement_agent)
 
-graph.add_edge(START, "flight_agent")
+graph.add_conditional_edges(
+    START,
+    choose_start_node,
+    {
+        "flight_agent": "flight_agent",
+        "refinement_agent": "refinement_agent",
+    },
+)
 graph.add_edge("flight_agent", "hotel_agent")
 graph.add_edge("hotel_agent", "itinerary_agent")
-graph.add_edge("itinerary_agent", "final_agent")
-graph.add_edge("final_agent", END)
+graph.add_edge("itinerary_agent", END)
+graph.add_edge("refinement_agent", END)
 
-
-# Persistent connection so both CLI and Streamlit can share the compiled app
 _conn = psycopg.connect(DATABASE_URL, autocommit=True)
 checkpointer = PostgresSaver(_conn)
 checkpointer.setup()
@@ -139,29 +156,23 @@ app = graph.compile(checkpointer=checkpointer)
 
 
 if __name__ == "__main__":
-    config = {
-        "configurable": {
-            "thread_id": "user_aarohi"
-        }
-    }
-
+    config = {"configurable": {"thread_id": "user_aarohi"}}
     user_input = input("Enter travel request: ")
-
     result = app.invoke(
         {
-            "messages": [
-                HumanMessage(content=user_input)
-            ],
+            "messages": [HumanMessage(content=user_input)],
             "user_query": user_input,
             "flight_results": "",
             "hotel_results": "",
             "itinerary": "",
-            "llm_calls": 0
+            "llm_calls": 0,
+            "preferences": "",
+            "mode": "plan",
+            "origin": "",
+            "destination": "",
+            "destination_airport": "",
         },
-        config=config
+        config=config,
     )
-
     print("\nFINAL RESPONSE:\n")
-
-    for msg in result["messages"]:
-        print(msg.content)
+    print(result["itinerary"])
